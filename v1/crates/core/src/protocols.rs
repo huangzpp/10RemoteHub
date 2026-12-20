@@ -2457,6 +2457,16 @@ pub fn select_ble_voice_protocol(fp: &BleVoiceFingerprint) -> Option<VoiceProtoc
 
 pub const HID_MSBC_CONTROL_REPORT: u8 = 5;
 pub const HID_MSBC_AUDIO_REPORTS: [u8; 3] = [6, 7, 8];
+/// Vendor HID report that takes the stream enable / disable command (old Xiaomi remotes such as
+/// `2717:32BA` only power their microphone between these commands; newer ones stream on their own).
+pub const HID_MSBC_ENABLE_REPORT: u8 = 4;
+/// 20-byte stream command: `00 00 00 80 01 00…` starts the microphone, byte 4 = `00` stops it.
+pub fn hid_msbc_stream_command(enable: bool) -> Vec<u8> {
+    let mut cmd = vec![0u8; 20];
+    cmd[3] = 0x80;
+    cmd[4] = u8::from(enable);
+    cmd
+}
 pub const HID_MSBC_VOICE_KEY_USAGE: &str = "hid:7:62";
 /// The remote emits one frame per 7.5 ms connection event; slower intervals lose most frames.
 pub const HID_MSBC_CONN_INTERVAL: u16 = 6;
@@ -2497,6 +2507,8 @@ pub struct HidMsbcSession {
     last_audio_ms: Option<u64>,
     /// Released: decode the remote's buffered tail until this time.
     ending_until_ms: Option<u64>,
+    /// The host has sent the stream-enable command and must send the disable command to stop.
+    mic_requested: bool,
     pub active: bool,
 }
 
@@ -2519,6 +2531,7 @@ impl HidMsbcSession {
             started_ms: 0,
             last_audio_ms: None,
             ending_until_ms: None,
+            mic_requested: false,
             active: false,
         })
     }
@@ -2529,6 +2542,23 @@ impl HidMsbcSession {
 
     pub fn has_report_ids(&self) -> bool {
         self.hid.has_ids
+    }
+
+    /// Host-driven stream request (the app started/stopped capturing). Old Xiaomi remotes need
+    /// the enable command before they power the microphone; newer ones ignore it and start on
+    /// their own report 5 edge. Idempotent with the report 5 handler.
+    pub fn set_host_active(&mut self, active: bool) -> ReportEvents {
+        if !active {
+            return self.finish_voice();
+        }
+        if self.decoder.is_some() && !self.mic_requested {
+            self.mic_requested = true;
+            return ReportEvents {
+                commands: vec![hid_msbc_stream_command(true)],
+                ..Default::default()
+            };
+        }
+        ReportEvents::default()
     }
 
     pub fn set_use_remote_mic(&mut self, enabled: bool) -> ReportEvents {
@@ -2563,13 +2593,26 @@ impl HidMsbcSession {
                     if let Some(d) = self.decoder.as_mut() {
                         d.reset();
                     }
-                    ReportEvents {
+                    let mut ev = ReportEvents {
                         voice: Some(true),
                         voice_restarted: restarted,
                         ..Default::default()
+                    };
+                    // Old Xiaomi remotes (2717:32BA) only stream after the host enables the mic.
+                    if !self.mic_requested {
+                        self.mic_requested = true;
+                        ev.commands.push(hid_msbc_stream_command(true));
                     }
+                    ev
                 }
-                Some(0) => self.begin_tail(now_ms),
+                Some(0) => {
+                    let mut ev = self.begin_tail(now_ms);
+                    if self.mic_requested {
+                        self.mic_requested = false;
+                        ev.commands.push(hid_msbc_stream_command(false));
+                    }
+                    ev
+                }
                 _ => ReportEvents::default(),
             };
         }
@@ -2681,10 +2724,15 @@ impl HidMsbcSession {
         self.ending_until_ms = None;
         let was_active = self.active;
         self.active = false;
-        ReportEvents {
+        let mut ev = ReportEvents {
             voice: was_active.then_some(false),
             ..Default::default()
+        };
+        if self.mic_requested {
+            self.mic_requested = false;
+            ev.commands.push(hid_msbc_stream_command(false));
         }
+        ev
     }
 
     pub fn disconnect(&mut self) -> ReportEvents {

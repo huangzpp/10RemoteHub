@@ -22,7 +22,7 @@ use crate::hci_proto::{
     HCI_OP_LE_CREATE_CONN, HCI_OP_LE_RAND, HCI_OP_LE_SET_SCAN_ENABLE, HCI_OP_LE_SET_SCAN_PARAMS,
     HCI_OP_READ_BD_ADDR, HCI_OP_READ_LOCAL_VERSION, HCI_OP_RESET, HciError, L2CAP_CID_ATT,
     L2CAP_CID_SMP, SmpAction, SmpJustWorksInitiator, SmpPhase, encode_att_write_cmd,
-    encode_fiber0d_cmd_write, encode_hci_command,
+    encode_att_write_req, encode_fiber0d_cmd_write, encode_hci_command,
     encode_conn_update, encode_le_start_encryption, encode_voice_conn_update, hex_to_fixed,
     is_known_external_bt_dongle, is_known_integrated_bt_device, is_usb_bluetooth_hci,
     parse_att_notification, parse_local_version_resp,
@@ -39,8 +39,8 @@ use remotehub_core::protocols::{
     AtvVoiceSession, FIBER0D_VOICE_COMMAND_REPORT, FIBER0D_VOICE_FRAME_REPORT,
     FIBER0D_VOICE_KEY_REPORT, FIBER0D_VOICE_TAIL_MS, Fiber0dSession, GenericBleSession,
     BleVoiceFingerprint, HID_MSBC_AUDIO_REPORTS, HID_MSBC_CONN_INTERVAL, HID_MSBC_CONTROL_REPORT,
-    HidMsbcSession, ReportEvents, VoiceProtocolId, fallback_ble_pair, parse_pnp_id,
-    select_ble_voice_protocol,
+    HID_MSBC_ENABLE_REPORT, HidMsbcSession, ReportEvents, VoiceProtocolId, fallback_ble_pair,
+    parse_pnp_id, select_ble_voice_protocol,
 };
 use remotehub_core::source::{ChannelHealth, HealthCode, SourceEvent, SourceStatus, TransportKind};
 use serde::{Deserialize, Serialize};
@@ -2162,6 +2162,9 @@ struct ActiveBleConn {
     session: ActiveBleSession,
     smp: SmpJustWorksInitiator,
     fiber0d_tail_deadline: Option<Instant>,
+    /// HID mSBC stream-command report 4 (value handle + characteristic properties).
+    hid_msbc_cmd_handle: Option<u16>,
+    hid_msbc_cmd_props: Option<u8>,
     /// Battery Level value handle: its notifications are battery readings, not reports.
     battery_handle: Option<u16>,
     /// No usable level at connect: read again at this time (a Read Request answered in the
@@ -2421,6 +2424,8 @@ fn scan_gatt_layout(
     let mut report_handles = HashMap::new();
     let mut cmd_handle = None;
     let mut cmd_props = None;
+    let mut hid_msbc_cmd_handle = None;
+    let mut hid_msbc_cmd_props = None;
     let mut hid_cccds: Vec<(u16, u8)> = Vec::new();
     let mut notifying_non_input: Vec<(u16, u8, Vec<u16>)> = Vec::new();
     let hid_chars = discover_chars(hid_start, hid_end, smp, &mut new_bond)?;
@@ -2485,6 +2490,16 @@ fn scan_gatt_layout(
                     if report_id == FIBER0D_VOICE_COMMAND_REPORT {
                         cmd_handle = Some(val_h);
                         cmd_props = Some(props);
+                    }
+                    // HID mSBC stream command report (4): old Xiaomi remotes report it as a
+                    // writable feature report, others as an output report. Keep the first
+                    // writable one.
+                    if report_id == HID_MSBC_ENABLE_REPORT
+                        && (props & 0x08) != 0
+                        && hid_msbc_cmd_handle.is_none()
+                    {
+                        hid_msbc_cmd_handle = Some(val_h);
+                        hid_msbc_cmd_props = Some(props);
                     }
                 }
             }
@@ -2686,6 +2701,8 @@ fn scan_gatt_layout(
         notifying_non_input,
         cmd_handle,
         cmd_props,
+        hid_msbc_cmd_handle,
+        hid_msbc_cmd_props,
         firmware,
         pnp_raw,
         atv_handles,
@@ -2854,9 +2871,10 @@ fn subscribe_gatt_layout(
         && subscribed_report_ids.contains(&FIBER0D_VOICE_KEY_REPORT)
         && subscribed_report_ids.contains(&FIBER0D_VOICE_FRAME_REPORT);
     diag.line(&format!(
-        "gatt done: hid reports={} subscribed={hid_cccd_subscribed} firmware={firmware:?} pnp={} protocol={voice_protocol:?} atv_voice={atv_voice_ready} fiber0d_voice={fiber0d_voice_ready} hid_msbc_voice={hid_msbc_voice_ready} battery={battery:?}",
+        "gatt done: hid reports={} subscribed={hid_cccd_subscribed} firmware={firmware:?} pnp={} protocol={voice_protocol:?} atv_voice={atv_voice_ready} fiber0d_voice={fiber0d_voice_ready} hid_msbc_voice={hid_msbc_voice_ready} hid_msbc_cmd={:?} battery={battery:?}",
         report_handles.len(),
         hex_prefix(&pnp_raw, pnp_raw.len()),
+        layout.hid_msbc_cmd_handle,
     ));
 
     Ok(DiscoveredGatt {
@@ -3458,6 +3476,8 @@ fn run_ble_supervisor(
                         session,
                         smp,
                         fiber0d_tail_deadline: None,
+                        hid_msbc_cmd_handle: gatt.layout.hid_msbc_cmd_handle,
+                        hid_msbc_cmd_props: gatt.layout.hid_msbc_cmd_props,
                         battery_handle: gatt.layout.battery_handle,
                         battery_reread_at: battery_reread_at(gatt.battery, gatt.layout.battery_handle),
                         battery_reads: 0,
@@ -3527,6 +3547,8 @@ fn run_ble_supervisor(
                     use_remote_mic = enabled;
                     if let (Some(l), Some(conn)) = (link.as_ref(), active_conn.as_mut()) {
                         let peer_sid = ble_peer_source_id(&conn.address);
+                        let hid_cmd = conn.hid_msbc_cmd_handle;
+                        let hid_props = conn.hid_msbc_cmd_props;
                         match &mut conn.session {
                             ActiveBleSession::Fiber0d {
                                 session,
@@ -3559,6 +3581,13 @@ fn run_ble_supervisor(
                             }
                             ActiveBleSession::HidMsbc(session) => {
                                 let ev = session.set_use_remote_mic(enabled);
+                                send_hid_msbc_commands(
+                                    l,
+                                    conn.handle,
+                                    hid_cmd,
+                                    hid_props,
+                                    &ev.commands,
+                                );
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                             }
                             ActiveBleSession::Generic(_) => {}
@@ -3614,6 +3643,8 @@ fn run_ble_supervisor(
                 CollectorCmd::SetVoice(active) => {
                     if let (Some(l), Some(conn)) = (link.as_ref(), active_conn.as_mut()) {
                         let peer_sid = ble_peer_source_id(&conn.address);
+                        let hid_cmd = conn.hid_msbc_cmd_handle;
+                        let hid_props = conn.hid_msbc_cmd_props;
                         match &mut conn.session {
                             ActiveBleSession::Fiber0d {
                                 session,
@@ -3659,11 +3690,19 @@ fn run_ble_supervisor(
                                 }
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                             }
-                            // The host cannot open this remote's microphone; it can only end the
-                            // utterance (time limit / app stop).
+                            // The remote reports its own voice-key start on report 5; this host
+                            // request also enables (or ends) the microphone for remotes that
+                            // wait for the report 4 stream command.
                             ActiveBleSession::HidMsbc(session) => {
-                                if !active {
-                                    let ev = session.finish_voice();
+                                let ev = session.set_host_active(active);
+                                send_hid_msbc_commands(
+                                    l,
+                                    conn.handle,
+                                    hid_cmd,
+                                    hid_props,
+                                    &ev.commands,
+                                );
+                                if !ev.is_empty() {
                                     emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                                 }
                             }
@@ -3688,9 +3727,12 @@ fn run_ble_supervisor(
                         l.send_att(conn.handle, &[ATT_OP_READ_REQ, (h & 0xFF) as u8, (h >> 8) as u8]).is_ok();
                 }
             }
+            let hid_cmd = conn.hid_msbc_cmd_handle;
+            let hid_props = conn.hid_msbc_cmd_props;
             if let ActiveBleSession::HidMsbc(session) = &mut conn.session {
                 let ev = session.tick(session_ms());
                 if !ev.is_empty() {
+                    send_hid_msbc_commands(l, conn.handle, hid_cmd, hid_props, &ev.commands);
                     emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                 }
             }
@@ -3832,6 +3874,8 @@ fn run_ble_supervisor(
                                         on_event(&peer_sid, SourceEvent::Battery(p));
                                     }
                                 } else {
+                                    let hid_cmd = conn.hid_msbc_cmd_handle;
+                                    let hid_props = conn.hid_msbc_cmd_props;
                                     match &mut conn.session {
                                         ActiveBleSession::Fiber0d {
                                             session,
@@ -3910,6 +3954,13 @@ fn run_ble_supervisor(
                                         ActiveBleSession::HidMsbc(session) => {
                                             if let Some(&rid) = conn.report_handles.get(&val_h) {
                                                 let ev = session.feed(rid, payload, session_ms());
+                                                send_hid_msbc_commands(
+                                                    l,
+                                                    conn.handle,
+                                                    hid_cmd,
+                                                    hid_props,
+                                                    &ev.commands,
+                                                );
                                                 // Audio reports never carry keys: skip raw capture.
                                                 let raw = (!HID_MSBC_AUDIO_REPORTS.contains(&rid))
                                                     .then_some((rid, payload));
@@ -4233,6 +4284,8 @@ fn run_ble_supervisor(
                                         session: sess,
                                         smp,
                                         fiber0d_tail_deadline: None,
+                                        hid_msbc_cmd_handle: gatt.layout.hid_msbc_cmd_handle,
+                                        hid_msbc_cmd_props: gatt.layout.hid_msbc_cmd_props,
                                         battery_handle: gatt.layout.battery_handle,
                                         battery_reread_at: battery_reread_at(gatt.battery, gatt.layout.battery_handle),
                                         battery_reads: 0,
@@ -4314,6 +4367,35 @@ pub fn parse_le_adv_reports(evt: &[u8]) -> Vec<(String, &'static str, &[u8], i8)
         pos = rssi_idx + 1;
     }
     out
+}
+
+/// Send the stream commands a HID mSBC session produced (report 4 enable / disable) to the remote.
+/// Uses a Write Request when the report lacks Write Without Response (the 32BA feature report).
+fn send_hid_msbc_commands(
+    link: &UsbHciLink,
+    conn_handle: u16,
+    handle: Option<u16>,
+    props: Option<u8>,
+    commands: &[Vec<u8>],
+) {
+    let Some(h) = handle else { return };
+    let write_without_rsp = props.is_some_and(|p| (p & 0x04) != 0);
+    for c in commands {
+        let pdu = if write_without_rsp {
+            encode_att_write_cmd(h, c)
+        } else {
+            encode_att_write_req(h, c)
+        };
+        link.diag.line(&format!(
+            "hid-msbc stream cmd -> h=0x{h:04X} {} {}",
+            if write_without_rsp { "cmd" } else { "req" },
+            hex_prefix(c, c.len())
+        ));
+        if let Err(e) = link.send_att(conn_handle, &pdu) {
+            link.diag
+                .line(&format!("hid-msbc stream command write failed: {e}"));
+        }
+    }
 }
 
 fn emit_ble_events(

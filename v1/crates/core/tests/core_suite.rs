@@ -2192,6 +2192,51 @@ fn hid_msbc_session_decodes_voice_bit_exact_and_hides_voice_key() {
 }
 
 #[test]
+fn hid_msbc_sends_report4_stream_enable_and_disable_commands() {
+    use remotehub_core::protocols::{HidMsbcSession, hid_msbc_stream_command};
+    let enable = hid_msbc_stream_command(true);
+    assert_eq!(enable.len(), 20);
+    assert_eq!(enable[3], 0x80);
+    assert_eq!(enable[4], 1);
+    assert_eq!(hid_msbc_stream_command(false)[4], 0);
+
+    // Old Xiaomi remotes (2717:32BA) power the mic only between these commands.
+    let mut s = HidMsbcSession::new(&msbc_remote_report_map(), true).unwrap();
+    let mut start = [0u8; 20];
+    start[0] = 1;
+    let ev = s.feed(5, &start, 0);
+    assert_eq!(ev.voice, Some(true));
+    assert_eq!(ev.commands, vec![enable.clone()]);
+    // A repeated start while already streaming does not resend the enable command.
+    assert!(s.feed(5, &start, 10).commands.is_empty());
+    // Releasing the voice key sends the disable command once.
+    let stop = [0u8; 20];
+    let ev = s.feed(5, &stop, 20);
+    assert_eq!(ev.commands, vec![hid_msbc_stream_command(false)]);
+    assert!(s.feed(5, &stop, 30).commands.is_empty());
+
+    // A host stop (time limit / mic off) disables a still-enabled microphone.
+    let mut s = HidMsbcSession::new(&msbc_remote_report_map(), true).unwrap();
+    s.feed(5, &start, 0);
+    let ev = s.set_host_active(false);
+    assert_eq!(ev.voice, Some(false));
+    assert_eq!(ev.commands, vec![hid_msbc_stream_command(false)]);
+    assert!(s.finish_voice().commands.is_empty());
+
+    // The host can enable before the remote reports its key; report 5 then does not resend.
+    let mut s = HidMsbcSession::new(&msbc_remote_report_map(), true).unwrap();
+    assert_eq!(s.set_host_active(true).commands, vec![enable]);
+    let ev = s.feed(5, &start, 0);
+    assert_eq!(ev.voice, Some(true));
+    assert!(ev.commands.is_empty());
+
+    // With the remote microphone off no command is ever produced.
+    let mut pc = HidMsbcSession::new(&msbc_remote_report_map(), false).unwrap();
+    assert!(pc.set_host_active(true).commands.is_empty());
+    assert!(pc.feed(5, &start, 0).commands.is_empty());
+}
+
+#[test]
 fn hid_msbc_session_counts_lost_frames_and_passes_voice_key_in_pc_mic_mode() {
     use remotehub_core::protocols::HidMsbcSession;
     let frames = include_bytes!("../../codec-msbc/tests/fixtures/sweep.msbc");
