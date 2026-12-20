@@ -239,6 +239,8 @@ fn is_known_bt_dongle(vid: u16, pid: u16) -> bool {
         0x33FA => pid == 0x0001,
         0x0B05 => matches!(pid, 0x17CB | 0x190E),
         0x0A5C => matches!(pid, 0x21E8 | 0x21E6),
+        // Built-in Intel Wireless-AC/AX Bluetooth USB function: optional direct (WinUSB) pass-through.
+        0x8087 => pid == 0x0A2A,
         _ => false,
     }
 }

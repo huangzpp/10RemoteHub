@@ -75,7 +75,11 @@ pub fn scan_usb_bt_dongles_readonly() -> Vec<DiscoveredBtDongle> {
             vendor: vid,
             product: pid,
             is_rtk: is_rtk_usb_dongle(vid, pid),
-            label: format!("USB 蓝牙棒 ({vid:04X}:{pid:04X})"),
+            label: if vid == 0x8087 && pid == 0x0A2A {
+                format!("内置 Intel 蓝牙 ({vid:04X}:{pid:04X})")
+            } else {
+                format!("USB 蓝牙棒 ({vid:04X}:{pid:04X})")
+            },
             instance_id: None,
             mode: None,
         });
