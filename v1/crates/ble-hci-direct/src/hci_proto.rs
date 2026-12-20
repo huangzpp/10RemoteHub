@@ -76,9 +76,18 @@ pub const VOICE_SUPERVISION_TIMEOUT_10MS: u16 = 200; // 2000 ms
 /// Covers built-in PCIe/M.2/onboard VIDs (`0x8087`, `0x05AC`, `0x0489`, `0x0E8D`, `0x13D3`, `0x04CA`, `0x0CF3`).
 pub const INTEGRATED_BT_VENDORS: &[u16] = &[0x8087, 0x05AC, 0x0489, 0x0E8D, 0x13D3, 0x04CA, 0x0CF3];
 
+/// Built-in USB Bluetooth controllers that are explicitly allowed to be driven directly (bound to
+/// WinUSB like an external dongle). The Intel Wireless-AC/AX combo radio is a standalone USB
+/// `E0/01/01` HCI function, so it can be passed through the same direct collector; every other
+/// integrated radio stays protected by [`is_known_integrated_bt_device`].
+pub const INTEGRATED_DIRECT_BT: &[(u16, u16)] = &[(0x8087, 0x0A2A)];
+
 /// Returns true for known built-in motherboard/laptop Wi-Fi+BT combo modules (including
 /// integrated `0BDA:B001..=B01F` combo PIDs such as `0BDA:B00C`).
 pub fn is_known_integrated_bt_device(vid: u16, pid: u16) -> bool {
+    if INTEGRATED_DIRECT_BT.contains(&(vid, pid)) {
+        return false;
+    }
     if INTEGRATED_BT_VENDORS.contains(&vid) {
         return true;
     }
@@ -112,6 +121,10 @@ pub fn is_known_external_bt_dongle(vid: u16, pid: u16) -> bool {
         0x33FA => pid == 0x0001,
         0x0B05 => matches!(pid, 0x17CB | 0x190E),
         0x0A5C => matches!(pid, 0x21E8 | 0x21E6),
+        // Built-in Intel Wireless-AC/AX combo Bluetooth (USB HCI function). Allowed for the
+        // optional direct (WinUSB) pass-through so a desktop without an external dongle can
+        // still use HID-mSBC voice remotes.
+        0x8087 => pid == 0x0A2A,
         _ => false,
     }
 }
