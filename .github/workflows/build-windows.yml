@@ -1,0 +1,103 @@
+name: Build Windows
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows x64
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: v1/apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            v1 -> target
+            v1/apps/desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: v1/apps/desktop
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build frontend
+        working-directory: v1/apps/desktop
+        run: pnpm build
+
+      - name: Build helper binaries
+        working-directory: v1
+        run: cargo build --release -p remotehub-win-driver-service --bin 10RemoteHubDriverService -p remotehub-cli --bin 10remotehub-cli
+
+      - name: Build desktop app
+        working-directory: v1/apps/desktop/src-tauri
+        run: cargo build --release --bin 10RemoteHub --features tauri/custom-protocol
+
+      - name: Smoke test
+        run: |
+          & "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" --smoke
+          if ($LASTEXITCODE -ne 0) { throw "10RemoteHub.exe --smoke failed" }
+          & "v1/target/release/10RemoteHubDriverService.exe" --smoke
+          if ($LASTEXITCODE -ne 0) { throw "10RemoteHubDriverService.exe --smoke failed" }
+          & "v1/target/release/10remotehub-cli.exe" actions kinds --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "10remotehub-cli.exe smoke failed" }
+
+      - name: Stage Windows files
+        run: |
+          $out = "dist-win"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" $out
+          Copy-Item "v1/target/release/10RemoteHubDriverService.exe" $out
+          Copy-Item "v1/target/release/10remotehub-cli.exe" $out
+          New-Item -ItemType Directory -Force -Path "$out/resources" | Out-Null
+          Copy-Item "v1/apps/desktop/src-tauri/resources/*" "$out/resources/"
+          $version = (Get-Content "v1/apps/desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          @(
+            "10RemoteHub $version (Windows x64)"
+            "commit: ${{ github.sha }}"
+            "ref: ${{ github.ref_name }}"
+            "built: $(Get-Date -Format o)"
+          ) | Set-Content -Encoding utf8 "$out/BUILD-INFO.txt"
+          Get-FileHash "$out/*.exe" -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
+            Set-Content -Encoding ascii "$out/SHA256SUMS.txt"
+          Get-ChildItem $out -Recurse -File | Select-Object FullName, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 10RemoteHub-windows-x64
+          path: dist-win
+          retention-days: 30
+          if-no-files-found: error
