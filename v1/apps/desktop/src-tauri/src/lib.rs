@@ -4019,10 +4019,112 @@ pub fn run_mapping_e2e(config_dir: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+/// Serve the built frontend (`<exe dir>/dist`) on localhost:1420 for this local MinGW build.
+///
+/// The `custom-protocol` production shell crashes WebView2 (msedge.dll 0xc0000005) when built
+/// with the MinGW toolchain used here, while the dev shell works; this tiny static server gives
+/// the dev shell its `devUrl` without needing Vite/pnpm running.
+fn serve_local_frontend() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let Some(dist) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("dist")))
+        .filter(|d| d.join("index.html").is_file())
+    else {
+        return;
+    };
+    let dist = Arc::new(dist);
+    for addr in ["127.0.0.1:1420", "[::1]:1420"] {
+        let Ok(listener) = TcpListener::bind(addr) else {
+            continue;
+        };
+        let dist = Arc::clone(&dist);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let dist = Arc::clone(&dist);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_path = parts.next().unwrap_or("/");
+                    if method != "GET" && method != "HEAD" {
+                        return;
+                    }
+                    let path = raw_path.split('?').next().unwrap_or("/");
+                    let path = path.split('#').next().unwrap_or("/");
+                    let bytes = path.as_bytes();
+                    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'%' && i + 2 < bytes.len() {
+                            let hi = (bytes[i + 1] as char).to_digit(16);
+                            let lo = (bytes[i + 2] as char).to_digit(16);
+                            if let (Some(h), Some(l)) = (hi, lo) {
+                                decoded.push((h * 16 + l) as u8);
+                                i += 3;
+                                continue;
+                            }
+                        }
+                        decoded.push(bytes[i]);
+                        i += 1;
+                    }
+                    let decoded = String::from_utf8_lossy(&decoded);
+                    let rel = decoded.trim_start_matches('/');
+                    let rel = if rel.is_empty() { "index.html" } else { rel };
+                    if rel.contains("..") {
+                        return;
+                    }
+                    let mut file = dist.join(rel);
+                    if file.is_dir() {
+                        file = file.join("index.html");
+                    }
+                    if !file.is_file() {
+                        file = dist.join("index.html");
+                    }
+                    let Ok(body) = std::fs::read(&file) else {
+                        return;
+                    };
+                    let mime = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                        "html" => "text/html; charset=utf-8",
+                        "js" | "mjs" => "text/javascript; charset=utf-8",
+                        "css" => "text/css; charset=utf-8",
+                        "json" => "application/json",
+                        "png" => "image/png",
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "svg" => "image/svg+xml",
+                        "ico" => "image/x-icon",
+                        "woff2" => "font/woff2",
+                        "wasm" => "application/wasm",
+                        _ => "application/octet-stream",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    if method == "GET" {
+                        let _ = stream.write_all(&body);
+                    }
+                });
+            }
+        });
+    }
+}
+
 fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mapping_e2e: bool) {
     let has_config_dir_override = config_dir_override.is_some();
     let config_dir = config_dir_override.unwrap_or_else(default_config_dir);
     install_panic_log(&config_dir);
+    serve_local_frontend();
     #[cfg(target_os = "windows")]
     let win_platform = Arc::new(remotehub_hal_windows::WinPlatformBackend::new());
     #[cfg(target_os = "windows")]
