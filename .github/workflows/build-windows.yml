@@ -66,8 +66,13 @@ jobs:
 
       - name: Smoke test
         run: |
-          & "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" --smoke
-          if ($LASTEXITCODE -ne 0) { throw "10RemoteHub.exe --smoke failed" }
+          # 10RemoteHub.exe 是 windows 子系统（GUI）程序，PowerShell 用 & 调用时不会等待、
+          # $LASTEXITCODE 也不可靠，这里用 Start-Process -Wait -PassThru 取真实退出码。
+          $smokeOut = Join-Path $env:RUNNER_TEMP "smoke-desktop.json"
+          $p = Start-Process -FilePath "v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe" `
+            -ArgumentList "--smoke" -Wait -PassThru -NoNewWindow -RedirectStandardOutput $smokeOut
+          Get-Content $smokeOut -TotalCount 6
+          if ($p.ExitCode -ne 0) { throw "10RemoteHub.exe --smoke failed (exit $($p.ExitCode))" }
           & "v1/target/release/10RemoteHubDriverService.exe" --smoke
           if ($LASTEXITCODE -ne 0) { throw "10RemoteHubDriverService.exe --smoke failed" }
           & "v1/target/release/10remotehub-cli.exe" actions kinds --json | Out-Null
